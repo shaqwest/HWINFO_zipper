@@ -1,6 +1,7 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import io
+from collections.abc import Callable
 
 from parser_engine import sanitize_name  # noqa: E402
 
@@ -14,17 +15,7 @@ def render_csv_graphs(
     csv_stem: str,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> list[tuple[str, bytes]]:
-    """Render each plot group as a stacked dark-themed JPEG.
-
-    Args:
-        parsed_data: Output of ``parse_hwinfo_csv``.
-        csv_stem: Source CSV file stem (e.g. ``"hwinfo_export"``).
-        progress_cb: Optional ``(idx, total)`` callback per group.
-
-    Returns:
-        ``[(filename, jpeg_bytes), ...]``. Each JPEG starts with
-        ``0xFF 0xD8 0xFF``.
-    """
+    """Render each plot group as a stacked dark-themed JPEG."""
     clean_stem = sanitize_name(csv_stem)
     df = parsed_data["df"]
     elapsed = parsed_data["elapsed_seconds"]
@@ -34,7 +25,9 @@ def render_csv_graphs(
     results: list[tuple[str, bytes]] = []
 
     for idx, (group_name, cols) in enumerate(plot_groups, start=1):
-        fig, axes = _build_group_figure(df, elapsed, cols, idx, total_groups)
+        fig, _axes = _build_group_figure(
+            df, elapsed, group_name, cols, idx, total_groups
+        )
         try:
             buf = io.BytesIO()
             fig.savefig(
@@ -62,6 +55,7 @@ def render_csv_graphs(
 def _build_group_figure(
     df: "pd.DataFrame",
     elapsed: list[float],
+    group_name: str,
     cols: list[str],
     idx: int,
     total_groups: int,
@@ -77,10 +71,9 @@ def _build_group_figure(
     if nrows == 1:
         axes = [axes]
 
-    # Dark flat styling shared across every subplot.
     fig.set_facecolor("#1E1E1E")
     fig.suptitle(
-        f"{idx}/{total_groups} Group: {sanitize_name(cols[0])}",
+        f"{idx}/{total_groups} Group: {group_name.replace('_', ' ')}",
         color="#E5E7EB",
         fontsize=12,
         y=0.98,
@@ -105,13 +98,13 @@ def _build_group_figure(
             label=col,
         )
         ax.set_title(
-            f"Column: {col}",
+            col,
             color="#E5E7EB",
             fontsize=10,
             pad=6,
         )
-        ax.set_xlabel("Elapsed Time (s)", color="#E5E7EB", fontsize=9, labelpad=4)
 
+    axes[-1].set_xlabel("Elapsed Time (s)", color="#E5E7EB", fontsize=9, labelpad=4)
     return fig, axes
 
 

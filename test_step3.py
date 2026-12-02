@@ -7,7 +7,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtWidgets import QApplication
 
 from batch_worker import BatchConvertWorker
 
@@ -38,7 +39,7 @@ class TestBatchWorkerStep3(unittest.TestCase):
     ]
 
     def setUp(self):
-        self.app = QCoreApplication.instance() or QCoreApplication([])
+        self.app = QApplication.instance() or QApplication([])
         self.temp_dir = Path(tempfile.mkdtemp(prefix="hwinfo_worker_"))
 
         self.valid_a = self.temp_dir / "valid_a.csv"
@@ -158,3 +159,4 @@ class TestBatchWorkerStep3(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

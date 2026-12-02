@@ -1,8 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import csv
 import os
 import re
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -10,6 +12,40 @@ import pandas as pd
 def sanitize_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9]+", "_", str(name)).strip("_")
     return cleaned or "Sensor"
+
+
+def _read_ragged_csv(filepath: str, encoding: str) -> pd.DataFrame:
+    with open(filepath, "r", encoding=encoding, newline="") as fh:
+        reader = csv.reader(fh)
+        header: list[str] | None = None
+        rows: list[list[str]] = []
+        for row in reader:
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            if header is None:
+                header = row
+                continue
+            n_cols = len(header)
+            if len(row) > n_cols:
+                row = row[:n_cols]
+            elif len(row) < n_cols:
+                row = row + [""] * (n_cols - len(row))
+            rows.append(row)
+
+    if not header or len(header) < 2 or not rows:
+        raise ValueError("No valid rows found in CSV.")
+
+    seen: dict[str, int] = {}
+    deduped_header: list[str] = []
+    for col in header:
+        if col in seen:
+            seen[col] += 1
+            deduped_header.append(f"{col}.{seen[col]}")
+        else:
+            seen[col] = 0
+            deduped_header.append(col)
+
+    return pd.DataFrame(rows, columns=deduped_header, dtype=str)
 
 
 def _read_raw_csv(filepath: str) -> pd.DataFrame:
@@ -29,6 +65,13 @@ def _read_raw_csv(filepath: str) -> pd.DataFrame:
             )
             if not df.empty and len(df.columns) >= 2:
                 return df
+        except pd.errors.ParserError:
+            try:
+                df = _read_ragged_csv(filepath, enc)
+                if not df.empty and len(df.columns) >= 2:
+                    return df
+            except Exception as exc:
+                last_err = exc
         except Exception as exc:
             last_err = exc
     raise ValueError(f"Unable to parse CSV structure: {last_err}")
@@ -48,10 +91,14 @@ def _extract_timestamps_and_elapsed(
         if date_col is not None:
             d_ser = df[date_col].fillna("").astype(str).str.strip()
             dt_input = (d_ser + " " + t_ser).str.strip()
+            dayfirst = bool(d_ser.str.match(r"^\d{1,2}\.\d{1,2}\.\d{4}$").any())
         else:
             dt_input = t_ser
+            dayfirst = False
 
-        parsed = pd.to_datetime(dt_input, format="mixed", errors="coerce")
+        parsed = pd.to_datetime(
+            dt_input, format="mixed", dayfirst=dayfirst, errors="coerce"
+        )
         if parsed.notna().sum() >= max(1, n_rows // 2):
             base_ts = parsed.dropna().iloc[0]
             secs = (parsed - base_ts).dt.total_seconds().to_numpy(float)
@@ -95,8 +142,8 @@ def _build_plot_groups(
     }
 
     fps_k = ("fps", "frame time", "frametime", "frame rate", "presentmon")
-    cpu_k = ("cpu", "core", "tctl", "tdie", "ccd", "apu")
     gpu_k = ("gpu", "hot spot", "hotspot", "shader", "graphics")
+    cpu_k = ("cpu", "core", "tctl", "tdie", "ccd", "apu")
     tc_m = ("°c", "[c]", "temp", "mhz", "clock", "effective")
     pwr_k = ("power", "[w]", "charge rate", "battery", "watt")
     mem_k = ("memory", "ram", "vram", "pagefile", "virtual")
@@ -106,10 +153,10 @@ def _build_plot_groups(
         low = col.lower()
         if any(k in low for k in fps_k):
             buckets["FPS_and_Frametime"].append(col)
-        elif any(k in low for k in cpu_k) and any(m in low for m in tc_m):
-            buckets["CPU_Temps_and_Clocks"].append(col)
         elif any(k in low for k in gpu_k) and any(m in low for m in tc_m):
             buckets["GPU_Temps_and_Clocks"].append(col)
+        elif any(k in low for k in cpu_k) and any(m in low for m in tc_m):
+            buckets["CPU_Temps_and_Clocks"].append(col)
         elif any(k in low for k in pwr_k):
             buckets["System_Power_and_Battery"].append(col)
         elif any(k in low for k in mem_k):

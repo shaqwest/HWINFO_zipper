@@ -1,4 +1,4 @@
-import os
+﻿import os
 import tempfile
 import unittest
 from parser_engine import parse_hwinfo_csv
@@ -12,15 +12,16 @@ class TestParseHwInfoCsv(unittest.TestCase):
             "Framerate [FPS]",
             "CPU (Tctl/Tdie) [°C]",
             "GPU Temperature [°C]",
+            "GPU Core Clock [MHz]",
             "CPU Package Power [W]",
             "Thermal Throttling [Yes/No]",
             "TotalHost WHEA Errors",
         ])
         csv_lines = [
             hdr,
-            "17.11.2026,15:00:00.000,144.0,68.5,61.0,28.4,No,0",
-            "17.11.2026,15:00:01.000,142.5,72.0,63.2,31.0,Yes,0",
-            "17.11.2026,15:00:02.000,138.0,74.1,64.0,32.5,No,1",
+            "17.11.2026,15:00:00.000,144.0,68.5,61.0,2150.0,28.4,No,0",
+            "17.11.2026,15:00:01.000,142.5,72.0,63.2,2145.0,31.0,Yes,0",
+            "17.11.2026,15:00:02.000,138.0,74.1,64.0,2140.0,32.5,No,1",
             hdr,
         ]
         fd_valid, self.valid_path = tempfile.mkstemp(suffix=".csv")
@@ -28,13 +29,23 @@ class TestParseHwInfoCsv(unittest.TestCase):
         with open(self.valid_path, "wb") as f:
             f.write("\r\n".join(csv_lines).encode("cp1252"))
 
+        ragged_lines = [
+            hdr,
+            "17.11.2026,15:00:00.000,144.0,68.5,61.0,2150.0,28.4,No,0",
+            "17.11.2026,15:00:01.000,142.5,72.0,63.2,2145.0,31.0,Yes,0,extra_field",
+        ]
+        fd_rag, self.ragged_path = tempfile.mkstemp(suffix=".csv")
+        os.close(fd_rag)
+        with open(self.ragged_path, "wb") as f:
+            f.write("\r\n".join(ragged_lines).encode("cp1252"))
+
         fd_bad, self.corrupt_path = tempfile.mkstemp(suffix=".csv")
         os.close(fd_bad)
         with open(self.corrupt_path, "wb") as f:
             f.write(b"not,a,valid,hwinfo\r\nhello,world,foo,bar\r\n")
 
     def tearDown(self):
-        for p in (self.valid_path, self.corrupt_path):
+        for p in (self.valid_path, self.ragged_path, self.corrupt_path):
             if os.path.exists(p):
                 os.remove(p)
 
@@ -47,9 +58,15 @@ class TestParseHwInfoCsv(unittest.TestCase):
         )
         self.assertIn("TotalHost WHEA Errors", res["triggered_alerts"])
         self.assertIn("ANOMALY & LIMIT ALERTS", res["summary_txt"])
-        names = [g[0] for g in res["plot_groups"]]
-        self.assertIn("FPS_and_Frametime", names)
-        self.assertIn("Alert_Flags", names)
+        groups = dict(res["plot_groups"])
+        self.assertIn("FPS_and_Frametime", groups)
+        self.assertIn("Alert_Flags", groups)
+        self.assertIn("GPU Core Clock [MHz]", groups["GPU_Temps_and_Clocks"])
+        self.assertNotIn("GPU Core Clock [MHz]", groups["CPU_Temps_and_Clocks"])
+
+    def test_ragged_hwinfo_rows_parse_cleanly(self):
+        res = parse_hwinfo_csv(self.ragged_path, all_sensors=False)
+        self.assertEqual(res["total_samples"], 2)
 
     def test_all_sensors_chunks_by_four(self):
         res = parse_hwinfo_csv(self.valid_path, all_sensors=True)
