@@ -1,9 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
-import sys
+import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication
@@ -12,6 +13,7 @@ from batch_worker import BatchConvertWorker
 
 
 def _write_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     lines = [",".join(header)]
     lines.extend(",".join(str(v) for v in row) for row in rows)
     path.write_text("\r\n".join(lines), encoding="cp1252", newline="")
@@ -37,22 +39,19 @@ class TestBatchWorkerStep3(unittest.TestCase):
 
     def setUp(self):
         self.app = QCoreApplication.instance() or QCoreApplication([])
-        self.temp_dir = tempfile.mkdtemp(prefix="hwinfo_worker_")
-        self.csvs: list[Path] = []
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="hwinfo_worker_"))
 
-        self.valid_a = Path(self.temp_dir) / "valid_a.csv"
+        self.valid_a = self.temp_dir / "valid_a.csv"
         _write_csv(self.valid_a, self.CSV_HEADER, self.VALID_ROWS)
-        self.csvs.append(self.valid_a)
 
-        self.broken_mid = Path(self.temp_dir) / "broken_mid.csv"
+        self.broken_mid = self.temp_dir / "broken_mid.csv"
         _write_csv(
             self.broken_mid,
             self.CSV_HEADER,
             [["17.11.2026", "15:00:00.000", "garbage", "x", "y", "z", "w", "v"]],
         )
-        self.csvs.append(self.broken_mid)
 
-        self.valid_b = Path(self.temp_dir) / "valid_b.csv"
+        self.valid_b = self.temp_dir / "valid_b.csv"
         _write_csv(
             self.valid_b,
             self.CSV_HEADER,
@@ -61,80 +60,100 @@ class TestBatchWorkerStep3(unittest.TestCase):
                 ["17.11.2026", "15:00:01.000", "139.5", "71.5", "63.0", "30.0", "No", "0"],
             ],
         )
-        self.csvs.append(self.valid_b)
 
     def tearDown(self):
-        for p in self.csvs:
-            if p.exists():
-                p.unlink()
-        if Path(self.temp_dir).exists():
-            os.rmdir(self.temp_dir)
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_batch_worker_success_fail_counts_and_zip_content(self):
-        worker = BatchConvertWorker(
-            [str(self.valid_a), str(self.broken_mid), str(self.valid_b)],
-            all_sensors=False,
-        )
-        succeeded: list[str] = []
-        failed: list[tuple[str, str]] = []
-        progress: list[int] = []
-        zip_path = ""
+    def _run_worker(self, filepaths: list[str], all_sensors: bool = False):
+        worker = BatchConvertWorker(filepaths, all_sensors=all_sensors)
+        result: dict = {"called": False, "zip_path": "", "succeeded": [], "failed": [], "progress": []}
 
-        worker.file_started.connect(
-            lambda idx, name: print(f"[file_started] {idx} {name}")
-        )
-        worker.file_progress.connect(
-            lambda idx, pct: progress.append(pct) or print(f"[file_progress] {idx} {pct}")
-        )
-        worker.file_finished.connect(
-            lambda idx, ok, reason: print(
-                f"[file_finished] {idx} ok={ok} reason={reason!r}"
-            )
-        )
-        worker.batch_completed.connect(
-            lambda zp, succ, fl:
-            print(f"[batch_completed] zip={zp!r} succeeded={succ} failed={fl}")
-        )
+        def on_progress(_idx: int, pct: int) -> None:
+            result["progress"].append(pct)
 
-        def on_completed(zp, succ, fl):
-            nonlocal zip_path
-            zip_path = zp
-            succeeded.extend(succ)
-            failed.extend(fl)
+        def on_completed(zp: str, succ: list[str], fl: list[tuple[str, str]]) -> None:
+            result["called"] = True
+            result["zip_path"] = zp
+            result["succeeded"] = list(succ)
+            result["failed"] = list(fl)
 
+        worker.file_progress.connect(on_progress)
         worker.batch_completed.connect(on_completed)
 
         worker.start()
-        worker.wait(15000)
+        self.assertTrue(worker.wait(15000), "Worker thread timed out")
         self.app.processEvents()
+        return result
 
-        self.assertEqual(sorted(succeeded), ["valid_a.csv", "valid_b.csv"])
-        self.assertEqual(sorted(f for f, _ in failed), ["broken_mid.csv"])
-        self.assertEqual(len(failed), 1)
-        self.assertTrue(failed[0][1], "failed reason should be non-empty")
-        self.assertEqual(
-            failed[0][0], "broken_mid.csv",
-            "broken file tuple must carry its basename"
-        )
-        self.assertTrue(
-            any(p == 100 for p in progress),
-            f"progress 100 missing: {progress}",
-        )
+    def test_batch_worker_success_fail_counts_and_zip_content(self):
+        res = self._run_worker([str(self.valid_a), str(self.broken_mid), str(self.valid_b)])
 
-        if zip_path:
-            import zipfile
+        self.assertTrue(res["called"])
+        self.assertEqual(sorted(res["succeeded"]), ["valid_a.csv", "valid_b.csv"])
+        self.assertEqual([f for f, _ in res["failed"]], ["broken_mid.csv"])
+        self.assertTrue(res["failed"][0][1], "failed reason should be non-empty")
+        self.assertIn(100, res["progress"])
+        self.assertTrue(res["zip_path"] and os.path.isfile(res["zip_path"]))
 
-            with zipfile.ZipFile(zip_path) as zf:
+        try:
+            with zipfile.ZipFile(res["zip_path"]) as zf:
                 names = zf.namelist()
-                self.assertTrue(any(n.endswith(".txt") for n in names))
-                self.assertTrue(any(n.endswith(".jpeg") for n in names))
+                self.assertIn("valid_a.txt", names)
+                self.assertIn("valid_b.txt", names)
+                self.assertTrue(
+                    any(n.startswith("valid_a_graph") and n.endswith(".jpeg") for n in names),
+                    f"Missing valid_a JPEGs: {names}",
+                )
+                self.assertTrue(
+                    any(n.startswith("valid_b_graph") and n.endswith(".jpeg") for n in names),
+                    f"Missing valid_b JPEGs: {names}",
+                )
+                self.assertFalse(
+                    any("_csv_graph" in n for n in names),
+                    f"Unexpected _csv suffix in JPEG names: {names}",
+                )
                 self.assertTrue(
                     all(not n.startswith("./") and "/" not in n for n in names),
-                    f"entries must be root-level: {names}",
+                    f"Entries must be root-level: {names}",
                 )
-            os.remove(zip_path)
+        finally:
+            if os.path.exists(res["zip_path"]):
+                os.remove(res["zip_path"])
 
-        self.app.processEvents()
+    def test_duplicate_stems_are_disambiguated(self):
+        dup_a = self.temp_dir / "dir_a" / "session.csv"
+        dup_b = self.temp_dir / "dir_b" / "session.csv"
+        _write_csv(dup_a, self.CSV_HEADER, self.VALID_ROWS)
+        _write_csv(dup_b, self.CSV_HEADER, self.VALID_ROWS)
+
+        res = self._run_worker([str(dup_a), str(dup_b)])
+        self.assertEqual(len(res["succeeded"]), 2)
+        self.assertEqual(res["failed"], [])
+
+        try:
+            with zipfile.ZipFile(res["zip_path"]) as zf:
+                names = zf.namelist()
+                self.assertIn("session.txt", names)
+                self.assertIn("session_2.txt", names)
+                self.assertTrue(any(n.startswith("session_graph") for n in names))
+                self.assertTrue(any(n.startswith("session_2_graph") for n in names))
+        finally:
+            if res["zip_path"] and os.path.exists(res["zip_path"]):
+                os.remove(res["zip_path"])
+
+    def test_all_failed_deletes_temp_zip_and_emits_empty_path(self):
+        res = self._run_worker([str(self.broken_mid)])
+        self.assertTrue(res["called"])
+        self.assertEqual(res["succeeded"], [])
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["zip_path"], "")
+
+    def test_empty_queue_emits_cleanly(self):
+        res = self._run_worker([])
+        self.assertTrue(res["called"])
+        self.assertEqual(res["zip_path"], "")
+        self.assertEqual(res["succeeded"], [])
+        self.assertEqual(res["failed"], [])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,14 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import tempfile
+import zipfile
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
 from graph_renderer import render_csv_graphs
-from parser_engine import parse_hwinfo_csv
+from parser_engine import parse_hwinfo_csv, sanitize_name
 
 
 class BatchConvertWorker(QThread):
@@ -25,7 +26,7 @@ class BatchConvertWorker(QThread):
 
     def run(self) -> None:
         if not self.filepaths:
-            self.batch_completed("", [], [])
+            self.batch_completed.emit("", [], [])
             return
 
         with tempfile.NamedTemporaryFile(
@@ -35,58 +36,65 @@ class BatchConvertWorker(QThread):
 
         succeeded: list[str] = []
         failed: list[tuple[str, str]] = []
-        used_stems: set[str] = set()  # dedupe unique stems across parallel queues
+        used_stems: set[str] = set()
 
         try:
-            for idx, filepath in enumerate(self.filepaths):
-                filename = os.path.basename(filepath)
-                self.file_started.emit(idx, filename)
-                self.file_progress.emit(idx, 0)
+            with zipfile.ZipFile(
+                temp_zip_path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                for idx, filepath in enumerate(self.filepaths):
+                    filename = os.path.basename(filepath)
+                    self.file_started.emit(idx, filename)
+                    self.file_progress.emit(idx, 0)
 
-                try:
-                    parsed = parse_hwinfo_csv(filepath, all_sensors=self.all_sensors)
-                except Exception as exc:
-                    self._finish_file(
-                        idx, False, filename, type(exc).__name__ + ": " + str(exc)
+                    try:
+                        parsed = parse_hwinfo_csv(
+                            filepath, all_sensors=self.all_sensors
+                        )
+                    except Exception as exc:
+                        self._finish_file(
+                            idx, False, f"{type(exc).__name__}: {exc}"
+                        )
+                        failed.append((filename, str(exc)))
+                        continue
+
+                    self.file_progress.emit(idx, 20)
+                    unique_stem = self._next_unique_stem(filename, used_stems)
+
+                    try:
+                        graphs = render_csv_graphs(
+                            parsed,
+                            csv_stem=unique_stem,
+                            progress_cb=self._make_render_progress_cb(idx),
+                        )
+                    except Exception as exc:
+                        used_stems.discard(unique_stem)
+                        self._finish_file(
+                            idx, False, f"{type(exc).__name__}: {exc}"
+                        )
+                        failed.append((filename, str(exc)))
+                        continue
+
+                    zf.writestr(
+                        f"{unique_stem}.txt",
+                        parsed["summary_txt"].encode("utf-8"),
                     )
-                    failed.append((filename, str(exc)))
-                    continue
+                    for graph_name, graph_bytes in graphs:
+                        zf.writestr(graph_name, graph_bytes)
 
-                self.file_progress.emit(idx, 20)
-
-                try:
-                    graphs = render_csv_graphs(
-                        parsed,
-                        csv_stem=filename,
-                        progress_cb=self._make_render_progress_cb(idx),
-                    )
-                except Exception as exc:
-                    self._finish_file(
-                        idx, False, filename, type(exc).__name__ + ": " + str(exc)
-                    )
-                    failed.append((filename, str(exc)))
-                    continue
-
-                unique_stem = self._next_unique_stem(filename, used_stems)
-                self._write_zip_entries(
-                    temp_zip_path,
-                    [(unique_stem + ".txt", parsed["summary_txt"].encode("utf-8"))],
-                    [(g[0], g[1]) for g in graphs],
-                )
-
-                self.file_progress.emit(idx, 100)
-                self.file_finished.emit(idx, True, "")
-                succeeded.append(filename)
+                    self.file_progress.emit(idx, 100)
+                    self.file_finished.emit(idx, True, "")
+                    succeeded.append(filename)
         finally:
-            import zipfile
+            zip_ok = False
+            if succeeded:
+                try:
+                    with zipfile.ZipFile(temp_zip_path, "r") as zf:
+                        zip_ok = zf.testzip() is None
+                except Exception:
+                    zip_ok = False
 
-            try:
-                with zipfile.ZipFile(temp_zip_path, "r") as zf:
-                    bad = zf.testzip()
-            except Exception:
-                bad = "unreadable"
-
-            if not succeeded and bad is None:
+            if not zip_ok:
                 try:
                     os.remove(temp_zip_path)
                 except OSError:
@@ -116,23 +124,5 @@ class BatchConvertWorker(QThread):
         used_stems.add(unique)
         return unique
 
-    def _finish_file(self, idx: int, success: bool, filename: str, reason: str) -> None:
+    def _finish_file(self, idx: int, success: bool, reason: str) -> None:
         self.file_finished.emit(idx, success, reason)
-
-    def _write_zip_entries(
-        self, zip_path: str, text_entries: list[tuple[str, bytes]], jpeg_entries: list[tuple[str, bytes]]
-    ) -> None:
-        import zipfile
-
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for name, data in text_entries:
-                zf.writestr(name, data)
-            for name, data in jpeg_entries:
-                zf.writestr(name, data)
-
-
-def sanitize_name(name: str) -> str:
-    import re
-
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", str(name)).strip("_")
-    return cleaned or "Sensor"
