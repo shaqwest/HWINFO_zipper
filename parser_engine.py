@@ -16,36 +16,54 @@ def sanitize_name(name: str) -> str:
 
 def _read_ragged_csv(filepath: str, encoding: str) -> pd.DataFrame:
     with open(filepath, "r", encoding=encoding, newline="") as fh:
-        reader = csv.reader(fh)
-        header: list[str] | None = None
-        rows: list[list[str]] = []
-        for row in reader:
-            if not row or all(not cell.strip() for cell in row):
-                continue
-            if header is None:
-                header = row
-                continue
-            n_cols = len(header)
-            if len(row) > n_cols:
-                row = row[:n_cols]
-            elif len(row) < n_cols:
-                row = row + [""] * (n_cols - len(row))
-            rows.append(row)
+        rows = [
+            row
+            for row in csv.reader(fh)
+            if row and any(cell.strip() for cell in row)
+        ]
 
-    if not header or len(header) < 2 or not rows:
+    if len(rows) < 2 or len(rows[0]) < 2:
         raise ValueError("No valid rows found in CSV.")
+
+    # HWiNFO64 appends a repeated header row near EOF that includes any
+    # sensors added dynamically mid-session; prefer the widest header row.
+    first_hdr = rows[0]
+    header = first_hdr
+    for row in rows[1:]:
+        if (
+            len(row) > len(header)
+            and row[0].strip().lower() == first_hdr[0].strip().lower()
+            and row[1].strip().lower() == first_hdr[1].strip().lower()
+        ):
+            header = row
+
+    n_cols = len(header)
+    data_rows: list[list[str]] = []
+    for row in rows[1:]:
+        if len(row) > n_cols:
+            row = row[:n_cols]
+        elif len(row) < n_cols:
+            if header[-1].strip() == "" and row and row[-1].strip() == "":
+                row = row[:-1] + [""] * (n_cols - len(row)) + [row[-1]]
+            else:
+                row = row + [""] * (n_cols - len(row))
+        data_rows.append(row)
 
     seen: dict[str, int] = {}
     deduped_header: list[str] = []
-    for col in header:
-        if col in seen:
-            seen[col] += 1
-            deduped_header.append(f"{col}.{seen[col]}")
+    for idx, col in enumerate(header):
+        name = col.strip()
+        if not name:
+            deduped_header.append(f"Unnamed: {idx}")
+            continue
+        if name in seen:
+            seen[name] += 1
+            deduped_header.append(f"{name}.{seen[name]}")
         else:
-            seen[col] = 0
-            deduped_header.append(col)
+            seen[name] = 0
+            deduped_header.append(name)
 
-    return pd.DataFrame(rows, columns=deduped_header, dtype=str)
+    return pd.DataFrame(data_rows, columns=deduped_header, dtype=str)
 
 
 def _read_raw_csv(filepath: str) -> pd.DataFrame:
@@ -79,7 +97,7 @@ def _read_raw_csv(filepath: str) -> pd.DataFrame:
 
 def _extract_timestamps_and_elapsed(
     df: pd.DataFrame,
-) -> tuple[list[str], list[float], str]:
+) -> tuple[list[str], list[float]]:
     cols = df.columns
     time_col = next((c for c in cols if c.strip().lower() == "time"), None)
     date_col = next((c for c in cols if c.strip().lower() == "date"), None)
@@ -107,15 +125,38 @@ def _extract_timestamps_and_elapsed(
                     if secs[i] < secs[i - 1]:
                         secs[i:] += 86400.0
             secs = np.nan_to_num(secs, nan=0.0)
-            span = float(secs[-1] - secs[0]) if len(secs) > 1 else 0.0
-            mins, rem = divmod(int(round(max(0.0, span))), 60)
-            return raw_times, secs.tolist(), f"{mins:02d}:{rem:02d}"
+            return raw_times, secs.tolist()
 
     elapsed = [float(i) for i in range(n_rows)]
     labels = [f"{int(s) // 60:02d}:{int(s) % 60:02d}" for s in elapsed]
-    total_sec = elapsed[-1] if elapsed else 0.0
-    mins, rem = divmod(int(round(total_sec)), 60)
-    return labels, elapsed, f"{mins:02d}:{rem:02d}"
+    return labels, elapsed
+
+
+def _select_top_sensors(
+    numeric_df: pd.DataFrame,
+    candidates: list[str],
+    priority_rules: list[tuple[str, ...]],
+    limit: int = 6,
+) -> list[str]:
+    if not candidates:
+        return []
+
+    varying = [c for c in candidates if numeric_df[c].dropna().nunique() > 1]
+    pool = varying if varying else candidates
+
+    def _score(col: str) -> tuple[int, int, float]:
+        low = col.lower()
+        rank = len(priority_rules)
+        for idx, keywords in enumerate(priority_rules):
+            if all(k in low for k in keywords):
+                rank = idx
+                break
+        is_per_core = 1 if re.search(r"\bcore\s*\d+\b", low) else 0
+        vals = numeric_df[col].dropna().to_numpy(dtype=float)
+        span = float(vals.max() - vals.min()) if len(vals) else 0.0
+        return (rank, is_per_core, -span)
+
+    return sorted(pool, key=_score)[:limit]
 
 
 def _build_plot_groups(
@@ -145,7 +186,7 @@ def _build_plot_groups(
     gpu_k = ("gpu", "hot spot", "hotspot", "shader", "graphics")
     cpu_k = ("cpu", "core", "tctl", "tdie", "ccd", "apu")
     tc_m = ("°c", "[c]", "temp", "mhz", "clock", "effective")
-    pwr_k = ("power", "[w]", "charge rate", "battery", "watt")
+    pwr_k = ("power", "[w]", "charge rate", "battery", "watt", "stapm")
     mem_k = ("memory", "ram", "vram", "pagefile", "virtual")
     io_k = ("read rate", "write rate", "nvme", "ssd", "disk", "mb/s")
 
@@ -153,7 +194,11 @@ def _build_plot_groups(
         low = col.lower()
         if any(k in low for k in fps_k):
             buckets["FPS_and_Frametime"].append(col)
-        elif any(k in low for k in gpu_k) and any(m in low for m in tc_m):
+        elif (
+            any(k in low for k in gpu_k)
+            and any(m in low for m in tc_m)
+            and "memory" not in low
+        ):
             buckets["GPU_Temps_and_Clocks"].append(col)
         elif any(k in low for k in cpu_k) and any(m in low for m in tc_m):
             buckets["CPU_Temps_and_Clocks"].append(col)
@@ -164,11 +209,68 @@ def _build_plot_groups(
         elif any(k in low for k in io_k):
             buckets["Storage_Throughput"].append(col)
 
-    groups = [
-        (sanitize_name(k), v[:6]) for k, v in buckets.items() if v
-    ]
+    priorities: dict[str, list[tuple[str, ...]]] = {
+        "FPS_and_Frametime": [
+            ("framerate presented (avg)",),
+            ("framerate presented (1% low)",),
+            ("frame time presented (avg)",),
+            ("frame time displayed (1% high)",),
+            ("framerate displayed (avg)",),
+            ("framerate",),
+        ],
+        "CPU_Temps_and_Clocks": [
+            ("tctl",),
+            ("core temperatures (avg)",),
+            ("core clocks (avg)",),
+            ("core effective clocks (avg)",),
+            ("cpu core", "°c"),
+            ("cpu", "temp"),
+        ],
+        "GPU_Temps_and_Clocks": [
+            ("gpu temperature",),
+            ("gpu hot spot",),
+            ("gpu effective clock",),
+            ("gpu clock", "mhz"),
+            ("gpu core clock",),
+            ("gpu", "temp"),
+        ],
+        "System_Power_and_Battery": [
+            ("cpu package power",),
+            ("gpu power",),
+            ("apu stapm", "[w]"),
+            ("charge rate",),
+            ("battery voltage",),
+            ("total system power",),
+        ],
+        "Memory_and_VRAM": [
+            ("gpu memory allocated",),
+            ("gpu memory usage", "[%]"),
+            ("physical memory used",),
+            ("physical memory load",),
+            ("virtual memory committed",),
+            ("gpu d3d memory dedicated",),
+        ],
+        "Storage_Throughput": [
+            ("read rate",),
+            ("write rate",),
+        ],
+    }
+
+    groups: list[tuple[str, list[str]]] = []
+    for k, v in buckets.items():
+        if not v:
+            continue
+        selected = _select_top_sensors(
+            numeric_df, v, priorities.get(k, []), limit=6
+        )
+        if selected:
+            groups.append((sanitize_name(k), selected))
+
     if triggered_alerts:
-        groups.append(("Alert_Flags", triggered_alerts[:6]))
+        varying_alerts = [
+            c for c in triggered_alerts if numeric_df[c].dropna().nunique() > 1
+        ]
+        groups.append(("Alert_Flags", (varying_alerts or triggered_alerts)[:6]))
     if not groups:
         groups.append(("General_Sensors", cols[:6]))
     return groups
@@ -190,14 +292,14 @@ def parse_hwinfo_csv(filepath: str, all_sensors: bool = False) -> dict:
     if raw_df.empty:
         raise ValueError("No data rows remaining after header cleanup.")
 
-    t_labels, elapsed, duration = _extract_timestamps_and_elapsed(raw_df)
+    t_labels, elapsed = _extract_timestamps_and_elapsed(raw_df)
 
     meta_cols = {"date", "time"}
     numeric_cols: dict[str, pd.Series] = {}
     flag_cols: set[str] = set()
 
     for col in raw_df.columns:
-        if col.strip().lower() in meta_cols or col.startswith("Unnamed:"):
+        if not col or col.strip().lower() in meta_cols or col.startswith("Unnamed:"):
             continue
 
         s_str = raw_df[col].astype(str).str.strip()
@@ -233,6 +335,10 @@ def parse_hwinfo_csv(filepath: str, all_sensors: bool = False) -> dict:
 
     if numeric_df.empty:
         raise ValueError("No valid HWiNFO64 numeric sensor rows found.")
+
+    span = float(elapsed[-1] - elapsed[0]) if len(elapsed) > 1 else 0.0
+    mins, rem = divmod(int(round(max(0.0, span))), 60)
+    duration = f"{mins:02d}:{rem:02d}"
 
     alert_lines: list[str] = []
     triggered_alerts: list[str] = []
